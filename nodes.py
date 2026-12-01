@@ -2031,8 +2031,8 @@ class LLMPromptStudio:
                        "this node wrote for this target model (kept on disk, so it "
                        "survives a restart). 'pass user_prompt through': your text "
                        "as typed - for when it already is a prompt. 'stop with an "
-                       "error': the run stops. Either way the dot on the title "
-                       "turns red and the preview says what was sent."})
+                       "error': the run stops. Offline fallback results turn "
+                       "the title dot red and explain what was sent."})
         optional["story_mode"] = ("BOOLEAN", {"default": False,
             "label_on": "story: on", "label_off": "story: off",
             "tooltip": "For a series of images telling one story. The node keeps "

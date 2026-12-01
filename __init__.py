@@ -42,7 +42,8 @@ __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 
 # --------------------------------------------------------------------------
 # Server routes used by the front-end JS:
-#   GET /llm_prompt_studio/models?base_url=...&api_key=...   -> { "models": [...] }
+#   POST /llm_prompt_studio/models (JSON connection settings) -> { "models": [...] }
+#   GET /llm_prompt_studio/models (legacy compatibility)
 #   GET /llm_prompt_studio/templates                          -> { name: template }
 #   GET /llm_prompt_studio/status?base_url=...&api_key=...   -> { "online": bool }
 # --------------------------------------------------------------------------
@@ -53,9 +54,23 @@ try:
     routes = server.PromptServer.instance.routes
 
     @routes.get("/llm_prompt_studio/models")
+    @routes.post("/llm_prompt_studio/models")
     async def _route_models(request):
-        base_url = request.query.get("base_url", "http://localhost:1234/v1")
-        api_key = request.query.get("api_key", "")
+        # POST keeps credentials out of the request URL. Retain the legacy
+        # GET contract for older frontends and API clients.
+        if request.method == "POST":
+            try:
+                config = await request.json()
+            except (ValueError, TypeError):
+                return web.json_response({"error": "Invalid JSON"}, status=400)
+            if not isinstance(config, dict):
+                return web.json_response({"error": "Expected a JSON object"}, status=400)
+        else:
+            config = request.query
+        base_url = config.get("base_url", "http://localhost:1234/v1")
+        api_key = config.get("api_key", "")
+        if not isinstance(base_url, str) or not isinstance(api_key, str):
+            return web.json_response({"error": "Invalid connection settings"}, status=400)
         import asyncio
         loop = asyncio.get_event_loop()
 
@@ -95,7 +110,7 @@ try:
 
     @routes.get("/llm_prompt_studio/status")
     async def _route_status(request):
-        # Feeds the dot on the node's title. Short timeout: it is polled.
+        # Legacy explicit connectivity check; the frontend no longer polls.
         base_url = request.query.get("base_url", "http://localhost:1234/v1")
         api_key = request.query.get("api_key", "")
         import asyncio
