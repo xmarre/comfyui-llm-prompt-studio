@@ -329,12 +329,31 @@ function boxHeights(node) {
     return node.properties.boxHeights;
 }
 
+const resizeObservers = new WeakMap();
+
+function disconnectResizable(w) {
+    resizeObservers.get(w)?.disconnect();
+    resizeObservers.delete(w);
+}
+
+function installRemovalHook(nodeType) {
+    const original = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+        invalidateDiscovery(this);
+        pendingDiscovery.get(this)?.controller.abort();
+        for (const w of this.widgets || []) disconnectResizable(w);
+        return original?.apply(this, arguments);
+    };
+}
+
 function makeResizable(node, w) {
     try {
         // .element is the textarea itself (no wrapper); .inputEl is its
         // deprecated alias, kept only for older frontends.
         const el = w?.element || w?.inputEl;
-        if (!el || el.tagName !== "TEXTAREA" || el.dataset.cocoResize) return;
+        if (!node.graph || !el || el.tagName !== "TEXTAREA" ||
+            resizeObservers.has(w)) return;
+        const first = !el.dataset.cocoResize;
         el.dataset.cocoResize = "1";
         el.style.resize = "vertical";
         el.style.overflowY = "auto";
@@ -346,18 +365,25 @@ function makeResizable(node, w) {
         // before that takes the box out of the frontend's own distribution and
         // the node ends up shorter than its widgets - they then overlap whatever
         // sits below. Hence the `|| fall through` in every branch.
-        w.options = w.options || {};
-        const origMin = w.options.getMinHeight?.bind(w.options);
-        const origMax = w.options.getMaxHeight?.bind(w.options);
-        // _cocoBox = what the layout must reserve (margins included);
-        // _cocoHeight = the textarea itself, for the legacy canvas path, which
-        // has no margin to account for.
-        w.options.getMinHeight = () => w._cocoBox || origMin?.();
-        w.options.getMaxHeight = () => w._cocoBox || origMax?.();
-        if (typeof w.computeSize === "function") {
-            const origSize = w.computeSize.bind(w);
-            w.computeSize = (width) =>
-                w._cocoHeight ? [width, w._cocoHeight] : origSize(width);
+        if (first) {
+            w.options = w.options || {};
+            const origMin = w.options.getMinHeight?.bind(w.options);
+            const origMax = w.options.getMaxHeight?.bind(w.options);
+            // _cocoBox = what the layout must reserve (margins included);
+            // _cocoHeight = the textarea itself, for the legacy canvas path, which
+            // has no margin to account for.
+            w.options.getMinHeight = () => w._cocoBox || origMin?.();
+            w.options.getMaxHeight = () => w._cocoBox || origMax?.();
+            if (typeof w.computeSize === "function") {
+                const origSize = w.computeSize.bind(w);
+                w.computeSize = (width) =>
+                    w._cocoHeight ? [width, w._cocoHeight] : origSize(width);
+            }
+            const originalRemove = w.onRemove;
+            w.onRemove = function () {
+                disconnectResizable(w);
+                return originalRemove?.apply(this, arguments);
+            };
         }
 
         // Grow the NODE by exactly what the box gained: asking for its computed
@@ -366,7 +392,9 @@ function makeResizable(node, w) {
         // comparing against the last height we caused stops the loop.
         const margin = typeof w.margin === "number" ? w.margin : DEFAULT_WIDGET_MARGIN;
         let last = Math.round(el.offsetHeight);
-        new ResizeObserver(() => {
+        const observer = new ResizeObserver(() => {
+            if (resizeObservers.get(w) !== observer || !node.graph ||
+                !node.widgets?.includes(w) || !el.isConnected || w.hidden) return;
             const h = Math.max(MIN_BOX_HEIGHT, Math.round(el.offsetHeight));
             if (!h || Math.abs(h - last) < 2) return;
             const delta = h - last;
@@ -378,7 +406,9 @@ function makeResizable(node, w) {
             boxHeights(node)[w.name] = h;
             node.setSize([node.size[0], node.size[1] + delta]);
             app.graph.setDirtyCanvas(true, true);
-        }).observe(el);
+        });
+        observer.observe(el);
+        resizeObservers.set(w, observer);
 
         // Restoring a saved height goes through the same path: setting the style
         // fires the observer, which applies the delta to the node.
@@ -827,6 +857,7 @@ app.registerExtension({
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (PREVIEW_NODES.has(nodeData.name)) {
+            installRemovalHook(nodeType);
             // Token count first, then the text it counted. Both boxes are
             // rebuilt from the run's result, never from widgets_values.
             const onExec = nodeType.prototype.onExecuted;
@@ -871,6 +902,7 @@ app.registerExtension({
         }
 
         if (!NODE_NAMES.has(nodeData.name)) return;
+        installRemovalHook(nodeType);
 
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
@@ -1002,24 +1034,18 @@ app.registerExtension({
             // ones a wire is about to land on.
             if (type === 1 && !app.configuringGraph) {
                 const node = this;
-                setTimeout(() => syncPictureSlots(node), 0);
+                setTimeout(() => { if (node.graph) syncPictureSlots(node); }, 0);
             }
             // LiteGraph.OUTPUT === 2: a prompt_N wired or unwired.
             if (type === 2 && !app.configuringGraph) {
                 const node = this;
                 setTimeout(() => {
+                    if (!node.graph) return;
                     syncPromptOutputs(node);
                     node._cocoApplySequence?.();
                 }, 0);
             }
             return r;
-        };
-
-        const onRemoved = nodeType.prototype.onRemoved;
-        nodeType.prototype.onRemoved = function () {
-            invalidateDiscovery(this);
-            pendingDiscovery.get(this)?.controller.abort();
-            return onRemoved?.apply(this, arguments);
         };
 
         // A workflow loaded from disk goes through configure(), not through the
@@ -1074,7 +1100,7 @@ app.registerExtension({
             // where it cannot be missed, the preview alone is easy to overlook.
             const offline = message?.llm_offline;
             if (offline) {
-                node._llmOnline = false;
+                node._llmOnline = getWidget(node, "enabled")?.value === false ? undefined : false;
                 toast("warn", "LLM offline",
                       Array.isArray(offline) ? offline.join("") : String(offline));
             } else if (message?.llm_disabled || message?.llm_error ||
