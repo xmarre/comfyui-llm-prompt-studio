@@ -91,9 +91,10 @@ function harness() {
 
 test("unused extension, saved workflow and connection edits do not probe the LLM", async () => {
     const h = harness();
-    await h.extension.setup?.();
+    const setup = h.extension.setup?.();
     assert.equal(h.requests.length, 0);
     assert.equal(h.intervals.length, 0);
+    await setup;
     const n = await h.mount();
     h.edit(n, "base_url", "http://offline.test/v1");
     h.edit(n, "api_key", "new-token");
@@ -242,4 +243,13 @@ test("resize observers disconnect on widget and node teardown, including preview
     assert.equal(other.observers.length, 1);
     p.onRemoved();
     assert.equal(other.observers[0].disconnected, true);
+    p.graph = null;
+    const minHeight = pw.options.getMinHeight;
+    p.graph = other.graph;
+    p.onAdded(other.graph);
+    other.flush();
+    assert.equal(other.observers.length, 2);
+    assert.equal(pw.options.getMinHeight, minHeight);
+    p.onRemoved();
+    assert.equal(other.observers[1].disconnected, true);
 });

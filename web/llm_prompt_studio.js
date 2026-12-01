@@ -337,12 +337,27 @@ function disconnectResizable(w) {
 }
 
 function installRemovalHook(nodeType) {
+    const removed = new WeakSet();
     const original = nodeType.prototype.onRemoved;
     nodeType.prototype.onRemoved = function () {
+        removed.add(this);
         invalidateDiscovery(this);
         pendingDiscovery.get(this)?.controller.abort();
         for (const w of this.widgets || []) disconnectResizable(w);
         return original?.apply(this, arguments);
+    };
+    // Undo or another graph operation can reattach the same node instance.
+    // Restore observers without installing the sizing wrappers twice.
+    const onAdded = nodeType.prototype.onAdded;
+    nodeType.prototype.onAdded = function () {
+        const result = onAdded?.apply(this, arguments);
+        if (removed.delete(this)) {
+            const graph = this.graph;
+            setTimeout(() => {
+                if (!removed.has(this) && this.graph === graph) makeAllResizable(this);
+            }, 250);
+        }
+        return result;
     };
 }
 
