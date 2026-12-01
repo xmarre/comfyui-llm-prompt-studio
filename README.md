@@ -32,8 +32,10 @@ wire into the music model's two separate inputs), plus a generic preset.
   on the first run that needs it. `(auto) use the loaded model` is the default
   and the one to leave alone; `✏️ type a name…` opens a box, filled with the
   current name, for anything the list does not have — a remote model, a proxy
-  alias, a name that does not exist yet. The list refreshes when you change
-  `base_url` or `api_key`, and **🔄 Refresh the model list** re-reads it.
+  alias, a name that does not exist yet. **🔄 Refresh the model list** explicitly
+  queries the configured server. Changing `base_url` or `api_key` clears the
+  discovered choices but preserves the selected model. Opening workflows,
+  editing connection settings and leaving ComfyUI idle do not probe the LLM.
 - **Text boxes**:
   - `global_directives` – your own global rules, applied on top of the system
     prompt for **every** target model (e.g. "always add cinematic lighting").
@@ -272,10 +274,11 @@ wire into the music model's two separate inputs), plus a generic preset.
   reservation for nothing) is what stops it. The size is **fixed when the model
   loads**, so a copy already in memory at another size is unloaded and loaded
   again — the node says so in the console.
-- **Server status dot + `on_llm_offline`**: a dot at the right of the node's
-  title is **green** when the LLM answers at `base_url`, **red** when it does
-  not (checked every 10 s, grey until the first check). When a run finds the
-  server off, the workflow no longer gets an error text as its prompt:
+- **Last execution status + `on_llm_offline`**: the title dot reports the last
+  execution result received by the frontend: green for a successful result,
+  red for an offline fallback, grey before a result or for disabled/error
+  results. It is not a live connectivity monitor. Connection changes clear it;
+  there is no background polling. When a run finds the server off:
   - `reuse last prompt` (default): sends the last prompt this node wrote for
     this target model. It is saved in `last_prompts.json`, so it survives a
     ComfyUI restart. On a node that has never produced one, the run stops.
@@ -426,7 +429,7 @@ The node appears under **Add Node → LLM Prompt Studio**, named
 2. `base_url` = `http://localhost:1234/v1` (default).
 3. `api_key` can be anything (e.g. `lm-studio`).
 4. Leave `model` on **`(auto) use the loaded model`**, or pick one in the list
-   (press **🔄 Refresh the model list** if it looks stale).
+   (press **🔄 Refresh the model list** to discover available models).
 
 ### vLLM
 ```bash

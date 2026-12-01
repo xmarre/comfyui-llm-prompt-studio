@@ -8,16 +8,23 @@ const NODE_NAMES = new Set([NODE_NAME]);
 // the count plus the text it counted for the other.
 const PREVIEW_NODES = new Set(["LLMTextTokenPreview", "LLMTokenCount"]);
 let TEMPLATES = {};
+let templatesRequest;
 
 async function loadTemplates() {
     if (Object.keys(TEMPLATES).length) return TEMPLATES;
-    try {
-        const r = await api.fetchApi("/llm_prompt_studio/templates");
-        TEMPLATES = await r.json();
-    } catch (e) {
-        console.warn("[coco] could not load templates:", e);
+    if (!templatesRequest) {
+        templatesRequest = (async () => {
+            try {
+                const r = await api.fetchApi("/llm_prompt_studio/templates");
+                if (!r.ok) throw Error("Templates HTTP " + r.status);
+                TEMPLATES = await r.json();
+            } catch (e) {
+                console.warn("[coco] could not load templates:", e);
+            }
+            return TEMPLATES;
+        })().finally(() => { templatesRequest = undefined; });
     }
-    return TEMPLATES;
+    return templatesRequest;
 }
 
 function getWidget(node, name) {
@@ -140,94 +147,73 @@ function swapModelToCombo(node) {
     }
 }
 
-async function fetchModels(node) {
-    const base = getWidget(node, "base_url")?.value || "http://localhost:1234/v1";
-    const key = getWidget(node, "api_key")?.value || "";
-    const url =
-        "/llm_prompt_studio/models?base_url=" +
-        encodeURIComponent(base) +
-        "&api_key=" +
-        encodeURIComponent(key);
-    try {
-        const r = await api.fetchApi(url);
-        const data = await r.json();
-        return { base, ...data };
-    } catch (e) {
-        console.error("[coco] model list failed:", e);
-        return { base, models: [], suggested: null, error: String(e) };
-    }
-}
-
-// Refresh the dropdown, and - only when asked - select the detected chat model.
-// Text-encoder / embedding models are sorted to the bottom server-side.
-async function detectModel(node, select = false) {
-    const w = modelWidget(node);
-    if (!w) return;
-    const data = await fetchModels(node);
-    const served = Array.isArray(data.models) ? data.models : [];
-    if (!served.length) console.warn("[coco] no model at", data.base, data.error || "");
-    w.options = w.options || {};
-    w.options.values = modelValues(node, served);
-    const pick = data.suggested || served[0];
-    if (select && pick) w.value = pick;
-    else if (!w.options.values.includes(w.value)) w.value = PICK_AUTO;
-    w._last = w.value;
-    app.graph.setDirtyCanvas(true, true);
-}
-
-// ------------------------------------------------------------- server status
-// A dot on the title: green = the LLM answers at base_url, red = it does not,
-// grey = not asked yet. Polled, so it turns red BEFORE a run, not only after
-// one - and a run that had to fall back sets it too (onExecuted below).
-const STATUS_EVERY_MS = 10000;
+// Discovery is user-initiated. Never probe the LLM on load, edits or idle.
+const pendingDiscovery = new WeakMap();
 const DOT_COLORS = { true: "#3ddc84", false: "#ff4d4d", undefined: "#888888" };
-// One request per address and per round, however many nodes point at it.
-const statusCache = new Map();
 
-function serverStatus(base, key, force = false) {
-    const id = base + "\n" + key;
-    const hit = statusCache.get(id);
-    if (!force && hit && Date.now() - hit.at < STATUS_EVERY_MS - 500) return hit.promise;
-    const url =
-        "/llm_prompt_studio/status?base_url=" +
-        encodeURIComponent(base) +
-        "&api_key=" +
-        encodeURIComponent(key);
-    const promise = api
-        .fetchApi(url)
-        .then((r) => r.json())
-        .then((d) => !!d.online)
-        .catch(() => undefined); // ComfyUI itself unreachable: say nothing
-    statusCache.set(id, { at: Date.now(), promise });
-    return promise;
+function connection(node) {
+    return {
+        base_url: getWidget(node, "base_url")?.value || "http://localhost:1234/v1",
+        api_key: getWidget(node, "api_key")?.value || "",
+    };
 }
 
-async function refreshStatus(node, force = false) {
-    // LLM switched off: nothing to ask, the dot goes grey.
-    if (getWidget(node, "enabled")?.value === false) {
-        if (node._llmOnline !== undefined) {
-            node._llmOnline = undefined;
-            app.graph?.setDirtyCanvas(true, false);
-        }
-        return;
+function resetConnectionDisplay(node) {
+    const w = modelWidget(node);
+    if (w) {
+        w.options = w.options || {};
+        w.options.values = modelValues(node, []);
     }
-    const base = getWidget(node, "base_url")?.value || "http://localhost:1234/v1";
-    const key = getWidget(node, "api_key")?.value || "";
-    const online = await serverStatus(base, key, force);
-    if (online === node._llmOnline) return;
-    node._llmOnline = online;
-    app.graph?.setDirtyCanvas(true, false);
+    node._llmOnline = undefined;
+    app.graph?.setDirtyCanvas(true, true);
 }
 
-let statusTimer = null;
-function startStatusPolling() {
-    if (statusTimer) return;
-    statusTimer = setInterval(() => {
-        if (document.visibilityState !== "visible") return;
-        for (const node of app.graph?._nodes || []) {
-            if (NODE_NAMES.has(node.comfyClass || node.type)) refreshStatus(node);
+function invalidateDiscovery(node) {
+    const request = pendingDiscovery.get(node);
+    // Keep the single-flight slot until settlement, including after edits.
+    if (request) request.invalidated = true;
+}
+
+async function detectModel(node) {
+    const w = modelWidget(node);
+    const graph = node.graph;
+    if (!w || !graph || pendingDiscovery.has(node)) return;
+    const config = connection(node);
+    const request = { controller: new AbortController(), invalidated: false };
+    pendingDiscovery.set(node, request);
+    const current = () => {
+        const now = connection(node);
+        return !request.invalidated && node.graph === graph &&
+            modelWidget(node) === w &&
+            now.base_url === config.base_url && now.api_key === config.api_key;
+    };
+    try {
+        const response = await api.fetchApi("/llm_prompt_studio/models", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(config),
+            signal: request.controller.signal,
+        });
+        if (!response.ok) throw Error("Model discovery HTTP " + response.status);
+        const data = await response.json();
+        if (!current()) return;
+        const served = Array.isArray(data.models) ? data.models : [];
+        if (!served.length) {
+            toast("warn", "Model discovery", "No models returned; the current model is unchanged.");
+            return;
         }
-    }, STATUS_EVERY_MS);
+        w.options = w.options || {};
+        w.options.values = modelValues(node, served);
+        // Keep the saved model selection, including an unavailable model.
+        w._last = w.value;
+        app.graph?.setDirtyCanvas(true, true);
+    } catch (e) {
+        if (current() && !request.controller.signal.aborted) {
+            toast("warn", "Model discovery", "Could not retrieve models; the current model is unchanged.");
+        }
+    } finally {
+        if (pendingDiscovery.get(node) === request) pendingDiscovery.delete(node);
+    }
 }
 
 function toast(severity, summary, detail) {
@@ -343,12 +329,46 @@ function boxHeights(node) {
     return node.properties.boxHeights;
 }
 
+const resizeObservers = new WeakMap();
+
+function disconnectResizable(w) {
+    resizeObservers.get(w)?.disconnect();
+    resizeObservers.delete(w);
+}
+
+function installRemovalHook(nodeType) {
+    const removed = new WeakSet();
+    const original = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+        removed.add(this);
+        invalidateDiscovery(this);
+        pendingDiscovery.get(this)?.controller.abort();
+        for (const w of this.widgets || []) disconnectResizable(w);
+        return original?.apply(this, arguments);
+    };
+    // Undo or another graph operation can reattach the same node instance.
+    // Restore observers without installing the sizing wrappers twice.
+    const onAdded = nodeType.prototype.onAdded;
+    nodeType.prototype.onAdded = function () {
+        const result = onAdded?.apply(this, arguments);
+        if (removed.delete(this)) {
+            const graph = this.graph;
+            setTimeout(() => {
+                if (!removed.has(this) && this.graph === graph) makeAllResizable(this);
+            }, 250);
+        }
+        return result;
+    };
+}
+
 function makeResizable(node, w) {
     try {
         // .element is the textarea itself (no wrapper); .inputEl is its
         // deprecated alias, kept only for older frontends.
         const el = w?.element || w?.inputEl;
-        if (!el || el.tagName !== "TEXTAREA" || el.dataset.cocoResize) return;
+        if (!node.graph || !el || el.tagName !== "TEXTAREA" ||
+            resizeObservers.has(w)) return;
+        const first = !el.dataset.cocoResize;
         el.dataset.cocoResize = "1";
         el.style.resize = "vertical";
         el.style.overflowY = "auto";
@@ -360,18 +380,25 @@ function makeResizable(node, w) {
         // before that takes the box out of the frontend's own distribution and
         // the node ends up shorter than its widgets - they then overlap whatever
         // sits below. Hence the `|| fall through` in every branch.
-        w.options = w.options || {};
-        const origMin = w.options.getMinHeight?.bind(w.options);
-        const origMax = w.options.getMaxHeight?.bind(w.options);
-        // _cocoBox = what the layout must reserve (margins included);
-        // _cocoHeight = the textarea itself, for the legacy canvas path, which
-        // has no margin to account for.
-        w.options.getMinHeight = () => w._cocoBox || origMin?.();
-        w.options.getMaxHeight = () => w._cocoBox || origMax?.();
-        if (typeof w.computeSize === "function") {
-            const origSize = w.computeSize.bind(w);
-            w.computeSize = (width) =>
-                w._cocoHeight ? [width, w._cocoHeight] : origSize(width);
+        if (first) {
+            w.options = w.options || {};
+            const origMin = w.options.getMinHeight?.bind(w.options);
+            const origMax = w.options.getMaxHeight?.bind(w.options);
+            // _cocoBox = what the layout must reserve (margins included);
+            // _cocoHeight = the textarea itself, for the legacy canvas path, which
+            // has no margin to account for.
+            w.options.getMinHeight = () => w._cocoBox || origMin?.();
+            w.options.getMaxHeight = () => w._cocoBox || origMax?.();
+            if (typeof w.computeSize === "function") {
+                const origSize = w.computeSize.bind(w);
+                w.computeSize = (width) =>
+                    w._cocoHeight ? [width, w._cocoHeight] : origSize(width);
+            }
+            const originalRemove = w.onRemove;
+            w.onRemove = function () {
+                disconnectResizable(w);
+                return originalRemove?.apply(this, arguments);
+            };
         }
 
         // Grow the NODE by exactly what the box gained: asking for its computed
@@ -380,7 +407,9 @@ function makeResizable(node, w) {
         // comparing against the last height we caused stops the loop.
         const margin = typeof w.margin === "number" ? w.margin : DEFAULT_WIDGET_MARGIN;
         let last = Math.round(el.offsetHeight);
-        new ResizeObserver(() => {
+        const observer = new ResizeObserver(() => {
+            if (resizeObservers.get(w) !== observer || !node.graph ||
+                !node.widgets?.includes(w) || !el.isConnected || w.hidden) return;
             const h = Math.max(MIN_BOX_HEIGHT, Math.round(el.offsetHeight));
             if (!h || Math.abs(h - last) < 2) return;
             const delta = h - last;
@@ -392,7 +421,9 @@ function makeResizable(node, w) {
             boxHeights(node)[w.name] = h;
             node.setSize([node.size[0], node.size[1] + delta]);
             app.graph.setDirtyCanvas(true, true);
-        }).observe(el);
+        });
+        observer.observe(el);
+        resizeObservers.set(w, observer);
 
         // Restoring a saved height goes through the same path: setting the style
         // fires the observer, which applies the delta to the node.
@@ -836,15 +867,12 @@ app.registerExtension({
         defaultValue: true,
         onChange: () => app.graph?.setDirtyCanvas(true, true),
     }],
-    async setup() {
-        startStatusPolling();
-        await loadTemplates();
-    },
     async beforeConfigureGraph(graphData) {
         realignWorkflow(graphData);
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (PREVIEW_NODES.has(nodeData.name)) {
+            installRemovalHook(nodeType);
             // Token count first, then the text it counted. Both boxes are
             // rebuilt from the run's result, never from widgets_values.
             const onExec = nodeType.prototype.onExecuted;
@@ -889,6 +917,7 @@ app.registerExtension({
         }
 
         if (!NODE_NAMES.has(nodeData.name)) return;
+        installRemovalHook(nodeType);
 
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
@@ -910,36 +939,39 @@ app.registerExtension({
             dontSerialize(detectBtn);
             detectBtn._cocoGroup = "server";
 
-            // The LLM switch: the dot follows it straight away.
+            // Changes reset local display state without contacting the LLM.
             const sw = getWidget(node, "enabled");
             if (sw) {
                 const orig = sw.callback;
                 sw.callback = function () {
                     const r = orig?.apply(this, arguments);
-                    refreshStatus(node, true);
+                    node._llmOnline = undefined;
+                    app.graph?.setDirtyCanvas(true, false);
                     return r;
                 };
             }
 
-            // Pointing at another server must not keep offering the old list.
             for (const name of ["base_url", "api_key"]) {
                 const w = getWidget(node, name);
                 if (!w) continue;
                 const orig = w.callback;
                 w.callback = function () {
                     const r = orig?.apply(this, arguments);
-                    detectModel(node);
-                    refreshStatus(node, true);
+                    invalidateDiscovery(node);
+                    resetConnectionDisplay(node);
                     return r;
                 };
             }
 
             const applyTemplate = async () => {
-                await loadTemplates();
                 const tw = getWidget(node, "target_model");
                 const sw = getWidget(node, "system_prompt");
                 if (!tw || !sw) return;
-                const t = TEMPLATES[tw.value];
+                const target = tw.value;
+                const previous = sw.value;
+                await loadTemplates();
+                if (!node.graph || tw.value !== target || sw.value !== previous) return;
+                const t = TEMPLATES[target];
                 if (t != null) {
                     sw.value = t;
                     app.graph.setDirtyCanvas(true, true);
@@ -983,22 +1015,19 @@ app.registerExtension({
                 };
             }
 
-            // On a brand-new node: pre-fill the preset and show the detected model.
-            // Never clobber a saved/edited value, and never write error text into
-            // the model field (it stays empty -> auto-detected at run time).
+            // Initialize the local widgets; model discovery is manual.
+            // Never clobber a saved/edited prompt or model selection.
             setTimeout(() => {
+                if (!node.graph) return;
                 const sw = getWidget(node, "system_prompt");
                 if (sw && (!sw.value || !sw.value.trim())) applyTemplate();
-                // A saved name is kept as the selected entry; the list around
-                // it is refreshed either way. Auto stays the default pick.
+                // Keep the saved model selectable, even without discovery.
                 normalizeModel(node);
-                detectModel(node);
                 // After configure(), so a saved workflow's box heights are back.
                 makeAllResizable(node);
                 // Same reason: a workflow using image_6 must have its wires
                 // restored before the empty sockets around them are trimmed.
                 syncPictureSlots(node);
-                refreshStatus(node);
                 // A saved workflow may reopen with them shown, and with story
                 // mode in another state than the default.
                 node._cocoApplyFold?.();
@@ -1020,12 +1049,13 @@ app.registerExtension({
             // ones a wire is about to land on.
             if (type === 1 && !app.configuringGraph) {
                 const node = this;
-                setTimeout(() => syncPictureSlots(node), 0);
+                setTimeout(() => { if (node.graph) syncPictureSlots(node); }, 0);
             }
             // LiteGraph.OUTPUT === 2: a prompt_N wired or unwired.
             if (type === 2 && !app.configuringGraph) {
                 const node = this;
                 setTimeout(() => {
+                    if (!node.graph) return;
                     syncPromptOutputs(node);
                     node._cocoApplySequence?.();
                 }, 0);
@@ -1039,7 +1069,10 @@ app.registerExtension({
         nodeType.prototype.onConfigure = function () {
             const r = onConfigure?.apply(this, arguments);
             const node = this;
+            invalidateDiscovery(node);
+            resetConnectionDisplay(node);
             setTimeout(() => {
+                if (!node.graph) return;
                 syncPictureSlots(node);
                 syncPromptOutputs(node);
                 node._cocoApplySequence?.(false);
@@ -1047,7 +1080,7 @@ app.registerExtension({
             return r;
         };
 
-        // The status dot, right end of the title bar.
+        // Last reported execution outcome, not a live connectivity monitor.
         const onDrawForeground = nodeType.prototype.onDrawForeground;
         nodeType.prototype.onDrawForeground = function (ctx) {
             const r = onDrawForeground?.apply(this, arguments);
@@ -1082,10 +1115,11 @@ app.registerExtension({
             // where it cannot be missed, the preview alone is easy to overlook.
             const offline = message?.llm_offline;
             if (offline) {
-                node._llmOnline = false;
+                node._llmOnline = getWidget(node, "enabled")?.value === false ? undefined : false;
                 toast("warn", "LLM offline",
                       Array.isArray(offline) ? offline.join("") : String(offline));
-            } else if (message?.llm_disabled) {
+            } else if (message?.llm_disabled || message?.llm_error ||
+                       getWidget(node, "enabled")?.value === false) {
                 node._llmOnline = undefined;
             } else if (message?.text !== undefined) {
                 node._llmOnline = true;
